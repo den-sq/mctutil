@@ -34,12 +34,17 @@ Notes:
   not published on conda-forge today: `cloud-volume`, `dicom2jpg`,
   `igneous-pipeline`, `neuroglancer-scripts`, and `task-queue`.
 - Optional-dependency extras are declared for the heavy, orthogonal stacks:
-  `[als832]`, `[flats]`, `[phase]`, `[ng]`, `[serve]`, `[sino]`, `[mesh]`, `[aws]`, and
+  `[als832]`, `[flats]`, `[phase]`, `[denoise]`, `[ng]`, `[serve]`, `[sino]`, `[mesh]`,
+  `[aws]`, and
   `[dragonfly]`, so e.g. `python -m pip install -e .[mesh]` pulls only the
   mesh dependencies. The extras are complementary to `environment.yml`, not
   a replacement: conda-only packages stay in the conda env (`tomopy` for the
   sinogram/recon stack), and `[dragonfly]` is intentionally empty because
   ORS Dragonfly is Windows-only and not published on PyPI.
+- PyTorch, needed only by the `denoise` commands, is optional and not declared
+  anywhere: install the `torch` build that matches the machine's CUDA driver
+  into the runtime environment. Without it, `mctutil denoise` commands report
+  that it is missing; everything else is unaffected.
 - The Tifffile/Zarr compatibility line is intentionally bounded to Tifffile
   before its Zarr-3/Python-3.11 cutover and to Zarr 2 (2.18 or newer). See
   [DEPENDENCIES.md](DEPENDENCIES.md) for the update policy and smoke checks.
@@ -117,6 +122,8 @@ Each category has its own README with the full command breakdown; run
 - [`mosaic`](mctutil/mosaic/README.md) — multi-scan registration, stitch layout, stitching and denoising
   (`coarse`, `register`, `link-depth`, `refine`, `tilt-points`, `fit`, `layout`, `norm-fit`, `profile`,
   `stitch`, `spectra`, `wiener`, `window`, `to-u16`)
+- [`denoise`](mctutil/denoise/README.md) — self-supervised Noise2Inverse denoising of
+  reconstructed slice stacks (`n2i-train`, `n2i-apply`; needs PyTorch)
 - [`ng`](mctutil/ng/README.md) — Neuroglancer JSON, layer, and annotation
   helpers, plus `ng build`
 - [`serve`](mctutil/serve/README.md) — local data and visualization servers

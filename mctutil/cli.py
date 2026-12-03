@@ -3,6 +3,7 @@
 import click
 
 from mctutil.als832 import main as als832_group
+from mctutil.denoise import main as denoise_group
 from mctutil.flats import main as flats_group
 from mctutil.hpc import main as hpc_group
 from mctutil.mem import main as mem_group
@@ -63,3 +64,4 @@ main.add_command(parse_group, "parse")
 main.add_command(phase_group, "phase")
 main.add_command(hpc_group, "hpc")
 main.add_command(mosaic_group, "mosaic")
+main.add_command(denoise_group, "denoise")
