@@ -35,6 +35,10 @@ can be used in an ordinary Python environment.
   `denoise n2i-train --dry-run` work without it. The `[denoise]` extra covers
   the rest (`tifffile`). Tested with PyTorch 2.15 (CUDA 13.2 build, and on
   the CPU, which works but is slow).
+- CuPy, used only by the phase functions' optional `device="cuda"` path, is
+  excluded from pip and conda metadata because its wheel must match the local
+  CUDA driver (`cupy-cuda12x` or `cupy-cuda13x`). Install the matching wheel
+  in the runtime that will use the GPU; the CPU path never imports it.
 
 ## Verification
 
