@@ -47,6 +47,8 @@ import numpy as np
 from scipy import fft as sfft
 from scipy import ndimage
 
+from mctutil.phase import _device
+
 # ----------------------------------------------------------------------
 def wavelength_m(energy_kev):
 	return 1.23984193e-9 / energy_kev
@@ -81,9 +83,9 @@ def _pad_setup(ny, nx, pad):
 	y0, x0 = (py-ny)//2, (px_-nx)//2
 	return py, px_, y0, x0
 
-def _pad(a, py, px_, y0, x0):
+def _pad(a, py, px_, y0, x0, xp=np):
 	ny, nx = a.shape[-2:]
-	return np.pad(a, [(0,0)]*(a.ndim-2)+[(y0,py-ny-y0),(x0,px_-nx-x0)], mode='edge')
+	return xp.pad(a, [(0,0)]*(a.ndim-2)+[(y0,py-ny-y0),(x0,px_-nx-x0)], mode='edge')
 
 def _f2_grid(py, px_, pixel):
 	fy = sfft.fftfreq(py, pixel)[:, None]
@@ -91,11 +93,12 @@ def _f2_grid(py, px_, pixel):
 	return fy**2 + fx**2
 
 # ----------------------------------------------------------------------
+@_device.releasing
 def retrieve_phase(projections, energy_kev, pixel_m, distance_m,
 					method='single', slope=None, alpha=0.0, envelope=None,
 					reg_phi=(1e-6, 1e-10), reg_B=1e-10, lf_sigma=None,
 					pad=True, air_ratio=None, chunk=32, workers=-1,
-					dtype=np.float32):
+					dtype=np.float32, device='cpu'):
 	"""
 	projections : (ny,nx), (n_ang,ny,nx), or for CTF (n_dist,n_ang,ny,nx)
 					[or (n_dist,ny,nx)], flat-corrected intensities.
@@ -113,10 +116,16 @@ def retrieve_phase(projections, energy_kev, pixel_m, distance_m,
 					well-conditioned only if z_max >~ 0.5/(pi*lambda*f_obj^2).
 	air_ratio   : if set (e.g. 0.05), per-projection offset of phi and B fixed
 					to zero over that fraction of columns at each side (air).
+	device      : 'cpu' (NumPy/SciPy) or 'cuda' (CuPy). Filters are built on
+					the host either way; on 'cuda' each chunk of `chunk`
+					angles is uploaded, filtered and returned, so device
+					memory scales with `chunk`, not with the stack. Results
+					are host NumPy arrays and agree with 'cpu' to rounding.
 	Returns dict: B, phi (or None), and 'delta_proj' = Int(delta dz),
 					'mu_proj' = Int(mu dz) -- FBP these to get delta(r), mu(r).
 	"""
 	lam = wavelength_m(energy_kev)
+	xp, xfft, dev, host = _device.backend(device, workers)
 	P = np.asarray(projections, dtype)
 	single = np.isscalar(distance_m)
 	if pixel_m <= 0 or np.any(np.atleast_1d(np.asarray(distance_m, float)) <= 0):
@@ -134,7 +143,7 @@ def retrieve_phase(projections, energy_kev, pixel_m, distance_m,
 		ny, nx = stack.shape[-2:]
 		py, px_, y0, x0 = _pad_setup(ny, nx, pad)
 		F2 = _f2_grid(py, px_, pixel_m)
-		den = 1.0 + 4*np.pi**2 * zs[0] * slope * F2
+		den = dev(1.0 + 4*np.pi**2 * zs[0] * slope * F2)
 		if alpha != 0.0:
 			if envelope is None:
 				raise ValueError("'single' with alpha != 0 requires envelope: "
@@ -143,18 +152,17 @@ def retrieve_phase(projections, energy_kev, pixel_m, distance_m,
 			env_full = np.broadcast_to(np.asarray(envelope, dtype), stack.shape)
 		out = np.empty_like(stack)
 		for i0 in range(0, stack.shape[0], chunk):
-			blk = _pad(stack[i0:i0+chunk], py, px_, y0, x0)
+			blk = _pad(dev(stack[i0:i0+chunk]), py, px_, y0, x0, xp)
 			if alpha != 0.0:
-				Tp = _pad(env_full[i0:i0+chunk], py, px_, y0, x0)
-				I0a = np.clip(sfft.irfft2(sfft.rfft2(blk, workers=workers)/den,
-											s=(py, px_), workers=workers), 1e-6, None)
-				gy, gx = np.gradient(Tp, pixel_m, axis=(-2, -1))
-				corr = (np.gradient(I0a*gx, pixel_m, axis=-1)
-						+ np.gradient(I0a*gy, pixel_m, axis=-2))
+				Tp = _pad(dev(env_full[i0:i0+chunk]), py, px_, y0, x0, xp)
+				I0a = xp.clip(xfft.irfft2(xfft.rfft2(blk)/den,
+											s=(py, px_)), 1e-6, None)
+				gy, gx = xp.gradient(Tp, pixel_m, axis=(-2, -1))
+				corr = (xp.gradient(I0a*gx, pixel_m, axis=-1)
+						+ xp.gradient(I0a*gy, pixel_m, axis=-2))
 				blk = blk - zs[0]*alpha*corr
-			Ff = sfft.rfft2(blk, workers=workers) / den
-			out[i0:i0+chunk] = sfft.irfft2(Ff, s=(py, px_),
-											workers=workers)[..., y0:y0+ny, x0:x0+nx]
+			Ff = xfft.rfft2(blk) / den
+			out[i0:i0+chunk] = host(xfft.irfft2(Ff, s=(py, px_))[..., y0:y0+ny, x0:x0+nx])
 		B = -np.log(np.clip(out, 1e-6, None))
 		if alpha == 0.0:
 			phi = -(2*np.pi/lam) * slope * B
@@ -196,27 +204,34 @@ def retrieve_phase(projections, energy_kev, pixel_m, distance_m,
 			a12 = sum(-2*s_*c_ for s_, c_ in zip(S, C))
 			a22 = sum(c_*c_ for c_ in C) + reg_B
 			det = a11*a22 - a12*a12
+		# host-built filters -> device (identities on the CPU)
+		S, C = [dev(s_) for s_ in S], [dev(c_) for c_ in C]
+		if method == 'ctf_homogeneous' or (method == 'ctf' and slope is not None):
+			coef, denom = [dev(c_) for c_ in coef], dev(denom)
+		if method == 'ctf':
+			a11, a12, a22, det, Wb = (dev(a_) for a_ in (a11, a12, a22, det, Wb))
+			if slope is not None:
+				Hc = [dev(h_) for h_ in Hc]
 		phi = np.empty((n_ang, ny, nx), dtype)
 		B = np.empty((n_ang, ny, nx), dtype)
 		for i0 in range(0, n_ang, chunk):
-			G = [sfft.rfft2(_pad(stack[d, i0:i0+chunk]-1.0, py, px_, y0, x0),
-							workers=workers) for d in range(len(zs))]
+			G = [xfft.rfft2(_pad(dev(stack[d, i0:i0+chunk])-1.0, py, px_, y0, x0, xp))
+					for d in range(len(zs))]
 			if method == 'ctf':
 				if slope is not None:
 					# nonlinear defect correction: subtract the
 					# (nonlinear - linear) model mismatch at the prior
 					FBh = sum(c_*g for c_, g in zip(coef, G))/denom
 					Fph_h = -(2*np.pi/lam)*slope*FBh
-					Bh = sfft.irfft2(FBh, s=(py, px_), workers=workers)
-					phh = sfft.irfft2(Fph_h, s=(py, px_), workers=workers)
-					u = np.exp(-Bh/2 + 1j*phh)
-					U = sfft.fft2(u, workers=workers)
+					Bh = xfft.irfft2(FBh, s=(py, px_))
+					phh = xfft.irfft2(Fph_h, s=(py, px_))
+					u = xp.exp(-Bh/2 + 1j*phh)
+					U = xfft.fft2(u)
 					for d in range(len(zs)):
-						Inl = np.abs(sfft.ifft2(U*Hc[d], workers=workers))**2
-						Ilin = 1.0 + sfft.irfft2(2*S[d]*Fph_h - C[d]*FBh,
-													s=(py, px_), workers=workers)
-						G[d] = G[d] - sfft.rfft2((Inl - Ilin).astype(dtype),
-													workers=workers)
+						Inl = xp.abs(xfft.ifft2(U*Hc[d]))**2
+						Ilin = 1.0 + xfft.irfft2(2*S[d]*Fph_h - C[d]*FBh,
+													s=(py, px_))
+						G[d] = G[d] - xfft.rfft2((Inl - Ilin).astype(dtype))
 				b1 = sum(2*s_*g for s_, g in zip(S, G))
 				b2 = sum(-c_*g for c_, g in zip(C, G))
 				Fphi = (a22*b1 - a12*b2)/det
@@ -227,10 +242,8 @@ def retrieve_phase(projections, energy_kev, pixel_m, distance_m,
 			else:
 				FB = sum(c_*g for c_, g in zip(coef, G))/denom
 				Fphi = -(2*np.pi/lam)*slope*FB
-			phi[i0:i0+chunk] = sfft.irfft2(Fphi, s=(py, px_),
-											workers=workers)[..., y0:y0+ny, x0:x0+nx]
-			B[i0:i0+chunk] = sfft.irfft2(FB, s=(py, px_),
-											workers=workers)[..., y0:y0+ny, x0:x0+nx]
+			phi[i0:i0+chunk] = host(xfft.irfft2(Fphi, s=(py, px_))[..., y0:y0+ny, x0:x0+nx])
+			B[i0:i0+chunk] = host(xfft.irfft2(FB, s=(py, px_))[..., y0:y0+ny, x0:x0+nx])
 	else:
 		raise ValueError(f"unknown method {method!r}")
 
@@ -750,7 +763,7 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 							bootstrap=True, air_correct=True, pad=True,
 							reg_phi=(1e-6, 1e-10), reg_B=1e-10,
 							air_ratio=0.05, slope_sensitivity=None,
-							n_folds=0):
+							n_folds=0, device='cpu'):
 	"""One call from a multi-distance scan to a material table, with the
 	epistemic status of each output made explicit:
 
@@ -793,7 +806,10 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 	Covariances in 'cov' remain within-cluster voxel scatter (PSF-
 	correlated; not centroid standard errors). Requires an air/vacuum
 	region in the field of view. Noisy data: supply a rough slope; real
-	(non-periodic) data: keep pad=True with genuine air margins."""
+	(non-periodic) data: keep pad=True with genuine air margins.
+
+	device : 'cpu' or 'cuda'; runs retrieve_phase and fbp there (see
+		retrieve_phase). estimate_line_slope (slope=None) stays on the CPU."""
 	P = np.asarray(projections)
 	if P.ndim != 4:
 		raise ValueError("projections must be (n_dist, n_ang, ny, nx)")
@@ -808,10 +824,11 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 	def _points(sl, P_, angs_):
 		r = retrieve_phase(P_, energy_kev, pixel_m, distances_m,
 							method='ctf', slope=sl, pad=pad,
-							reg_phi=reg_phi, reg_B=reg_B, air_ratio=air_ratio)
-		mu_sl = np.stack([fbp(r['mu_proj'][:, k, :], angs_, pixel_m)
+							reg_phi=reg_phi, reg_B=reg_B, air_ratio=air_ratio,
+							device=device)
+		mu_sl = np.stack([fbp(r['mu_proj'][:, k, :], angs_, pixel_m, device)
 							for k in rows])
-		dl_sl = np.stack([fbp(r['delta_proj'][:, k, :], angs_, pixel_m)
+		dl_sl = np.stack([fbp(r['delta_proj'][:, k, :], angs_, pixel_m, device)
 							for k in rows])
 		pts = extract_material_points(mu_sl, dl_sl, n_materials + 1)
 		c = pts['centroids']
@@ -831,6 +848,7 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 		return (mu_m[order], dl_m[order], cov,
 				pts['fractions'][keep][order], air_pt)
 
+	_device._check(device)
 	slope_used, sinfo = slope, None
 	if slope is None:
 		if not bootstrap:
@@ -883,6 +901,7 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 				provenance=dict(energy_kev=energy_kev,
 								distances_m=list(np.atleast_1d(distances_m)),
 								rows=rows, air_correct=air_correct,
+								device=device,
 								slope_source=('estimated' if slope is None
 												else 'supplied'),
 								slope_info=sinfo))
@@ -912,18 +931,23 @@ def transfer_table(mu, delta, e_from, e_to,
 	return A_to[0] @ w, delta*(e_from/e_to)**2, info
 
 # ----------------------------------------------------------------------
-def fbp(sinogram, angles_deg, pixel_m):
+def fbp(sinogram, angles_deg, pixel_m, device='cpu'):
 	"""Minimal parallel-beam FBP (Ram-Lak). sinogram: (n_ang, nx).
-	Returns (nx, nx) map in the integrand's units (e.g. mu_proj -> mu [1/m])."""
+	Returns (nx, nx) map in the integrand's units (e.g. mu_proj -> mu [1/m]).
+	device: 'cpu', or 'cuda' to run the backprojection loop on the GPU
+	(float64, same interpolation; filtering stays on the host)."""
 	sinogram = np.asarray(sinogram, float)
 	if sinogram.ndim != 2 or sinogram.shape[0] != len(angles_deg):
 		raise ValueError("sinogram must be (n_ang, nx) with n_ang matching "
 							"angles_deg")
+	_device._check(device)
 	n_ang, nx = sinogram.shape
 	npad = sfft.next_fast_len(2*nx)
 	f = np.abs(sfft.fftfreq(npad, pixel_m))
 	q = sfft.ifft(sfft.fft(np.pad(sinogram, ((0, 0), (0, npad-nx))), axis=1)*f,
 					axis=1).real[:, :nx]
+	if device == 'cuda':
+		return _device.backproject_cuda(q, angles_deg) * np.pi / n_ang
 	xs = (np.arange(nx) - nx/2 + 0.5) * pixel_m
 	Xg, Yg = np.meshgrid(xs, xs)
 	rec = np.zeros((nx, nx))

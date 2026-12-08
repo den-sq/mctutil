@@ -27,6 +27,10 @@ can be used in an ordinary Python environment.
   `environment.yml` uses the same compatibility bounds as pip metadata.
 - Dragonfly APIs are excluded from pip and conda metadata because they exist
   only inside the ORS Dragonfly runtime.
+- CuPy, used only by the phase functions' optional `device="cuda"` path, is
+  excluded from pip and conda metadata because its wheel must match the local
+  CUDA driver (`cupy-cuda12x` or `cupy-cuda13x`). Install the matching wheel
+  in the runtime that will use the GPU; the CPU path never imports it.
 
 ## Verification
 
