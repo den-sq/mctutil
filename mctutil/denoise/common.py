@@ -243,6 +243,18 @@ def autocast(torch_module, device):
 	return contextlib.nullcontext()
 
 
+def inference_autocast(torch_module, device):
+	"""fp16 autocast for inference on CUDA; full precision elsewhere.
+
+	Tensor cores run fp16 at the bf16 rate, and its three extra mantissa bits bring the output about nine
+	times closer to a float32 pass (AAA588, 2026-12-08: median 2.7 against 24 uint16 steps). Its narrower
+	range is guarded in ``n2i.denoise_planes``: a tile with a non-finite prediction is redone in float32.
+	"""
+	if device.type == "cuda":
+		return torch_module.autocast("cuda", dtype=torch_module.float16)
+	return contextlib.nullcontext()
+
+
 def _usable_record(checkpoint) -> bool:
 	"""Whether a checkpoint dictionary carries what ``n2i-apply`` reads before building the network."""
 	try:

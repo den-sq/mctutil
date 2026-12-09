@@ -490,3 +490,65 @@ def test_default_unet_keeps_the_slice_shape_and_float32_output():
 
 	assert net.multiple == 8
 	assert tuple(output.shape) == (1, 1, 40, 56) and output.dtype == torch.float32
+
+
+def test_folded_network_matches_the_trained_network_in_float32():
+	torch = pytest.importorskip("torch")
+	from mctutil.denoise import unet
+
+	torch.manual_seed(0)
+	net = unet.UNet(3, (8, 16))
+	for layer in net.modules():
+		if isinstance(layer, torch.nn.BatchNorm2d):
+			layer.running_mean.uniform_(-0.5, 0.5)
+			layer.running_var.uniform_(0.5, 2.0)
+			layer.weight.data.uniform_(0.5, 1.5)
+			layer.bias.data.uniform_(-0.2, 0.2)
+	net.eval()
+	folded = unet.fold_batchnorm(net)
+	tile = torch.randn((2, 3, 24, 32))
+	with torch.no_grad():
+		expected, actual = net(tile), folded(tile)
+
+	assert not any(isinstance(layer, torch.nn.BatchNorm2d) for layer in folded.modules())
+	assert any(isinstance(layer, torch.nn.BatchNorm2d) for layer in net.modules())
+	assert torch.allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_inference_network_runs_uncompiled_when_compilation_fails(monkeypatch):
+	torch = pytest.importorskip("torch")
+	from mctutil.denoise import n2i, unet
+
+	def broken(_tile):
+		raise RuntimeError("Failed to find C compiler.")
+
+	monkeypatch.setattr(n2i.torch, "compile", lambda net: broken)
+	net = unet.UNet(1, (4, 8)).eval()
+	network = n2i.InferenceNetwork(net, compile_network=True)
+	tile = torch.randn((1, 1, 16, 16))
+	with torch.no_grad():
+		first, second = network(tile), network(tile)
+
+	assert network.compiled is None and network.multiple == net.multiple
+	assert torch.equal(first, net(tile).detach()) and torch.equal(second, first)
+
+
+def test_non_finite_tiles_are_redone_on_the_uncompiled_network():
+	torch = pytest.importorskip("torch")
+	from mctutil.denoise import common, n2i
+
+	class Overflowing:
+		"""Infinite under the (compiled, reduced-precision) call, finite from ``eager``."""
+		multiple = 1
+
+		def __call__(self, tile):
+			return torch.full_like(tile[:, :1], float("inf"))
+
+		def eager(self, tile):
+			return tile[:, :1] * 2
+
+	planes = [torch.arange(64, dtype=torch.float32).reshape(8, 8)]
+	plans = tuple(common.axis_plan(8, 8, 0) for _ in range(2))
+	result = n2i.denoise_planes(Overflowing(), planes, plans, 0.5, torch.device("cpu"))
+
+	assert np.array_equal(result, np.arange(64, dtype=np.float32).reshape(8, 8))

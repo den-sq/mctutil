@@ -101,10 +101,21 @@ equals a whole-slice pass up to floating-point rounding of the convolution
 kernels; a smaller overlap is accepted with a warning. With `--z-range`, only
 those positions are written, but neighbours outside the range are still read.
 
+For inference the network's BatchNorm layers are folded into the convolutions
+before them (same function, fewer passes over the activations). On CUDA, tiles
+run under fp16 autocast (training keeps bf16) and the network is compiled with
+`torch.compile` on the first tile. fp16 runs at the bf16 rate on tensor cores
+and lands much closer to a float32 pass: on an AAA588 slice the median
+difference from float32 was 2.7 uint16 steps of the display window, against 24
+for bf16. A tile whose fp16 prediction is not finite is redone in float32 and
+logged. Compilation needs a C compiler (e.g. `build-essential`) for Triton; if
+it fails, a warning is logged and the uncompiled network is used.
+
 Measured on 11632 x 11632 float32 slices with the default network, `--ctx 1`,
-`--tile 2048`: 2.5 GiB peak allocated (3.7 GiB reserved) GPU memory and about
-3 s of GPU time per slice on an RTX A6000. Lower `--tile` if a GPU runs out of
-memory; raise it to cut the overlap overhead.
+`--tile 2048` on an RTX A6000: 2.5 GiB peak allocated GPU memory; 3.4 s of GPU
+time per slice with bf16 and no folding, 2.9 s folded with fp16, and 2.5 s
+compiled (about 15 s of one-time compilation per run). Larger tiles were not
+faster (4096: 3.1 s folded, bf16). Lower `--tile` if a GPU runs out of memory.
 
 `--dtype uint16` maps `round(clip((v - LO) / (HI - LO), 0, 1) * 65535)`, so LO
 becomes 0 and HI 65535. Outputs are written atomically (a hidden `.part` file

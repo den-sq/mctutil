@@ -5,9 +5,12 @@ Imports PyTorch at module level; the commands import this module only after ``co
 
 from __future__ import annotations
 
+import copy
+
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.utils.fusion import fuse_conv_bn_eval
 
 
 ARCHITECTURE = "unet2.5d"
@@ -52,6 +55,27 @@ class UNet(nn.Module):
 			x = merge(torch.cat([up(x), skips.pop()], 1))
 		with torch.autocast(x.device.type, enabled=False):
 			return self.head(x.float())
+
+
+def fold_batchnorm(net: UNet) -> UNet:
+	"""An inference copy of an eval-mode ``net`` with every BatchNorm folded into the convolution before it.
+
+	The function is unchanged; each block makes two fewer passes over its activations, and LeakyReLU runs in
+	place. Not for training: the folded blocks have no BatchNorm statistics to update.
+	"""
+	folded = copy.deepcopy(net).eval()
+	for blocks in (folded.down, folded.merge):
+		for index, block in enumerate(blocks):
+			layers = []
+			for layer in block:
+				if isinstance(layer, nn.BatchNorm2d):
+					layers[-1] = fuse_conv_bn_eval(layers[-1], layer)
+				elif isinstance(layer, nn.LeakyReLU):
+					layers.append(nn.LeakyReLU(layer.negative_slope, inplace=True))
+				else:
+					layers.append(layer)
+			blocks[index] = nn.Sequential(*layers)
+	return folded
 
 
 def architecture(ctx: int, features) -> dict:

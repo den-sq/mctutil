@@ -161,16 +161,42 @@ def save_checkpoint(path: Path, net: unet.UNet, record: dict) -> None:
 	os.replace(partial, path)
 
 
-def load_network(checkpoint: dict, device) -> unet.UNet:
+class InferenceNetwork:
+	"""A checkpoint's network for inference: BatchNorm folded, and on request compiled with ``torch.compile``.
+
+	Compilation happens on the first call. If it fails (Inductor needs a C compiler and Triton), the failure
+	is logged once and the uncompiled network serves every call, so a missing compiler costs speed, not the
+	run. ``eager`` is the uncompiled network; ``multiple`` is its pooling factor.
+	"""
+
+	def __init__(self, net: unet.UNet, compile_network: bool):
+		self.eager = net
+		self.multiple = net.multiple
+		self.compiled = torch.compile(net) if compile_network else None
+
+	def __call__(self, tile: torch.Tensor) -> torch.Tensor:
+		if self.compiled is not None:
+			try:
+				return self.compiled(tile)
+			except Exception as exc:  # any compile failure falls back to the same network
+				reason = str(exc).strip().splitlines()[-1] if str(exc).strip() else type(exc).__name__
+				log.write("N2I Apply", f"torch.compile failed ({reason[:200]}); continuing uncompiled",
+							log_level=LOG.WARN)
+				self.compiled = None
+		return self.eager(tile)
+
+
+def load_network(checkpoint: dict, device) -> InferenceNetwork:
+	"""The checkpoint's network on ``device`` for inference; compiled on CUDA (see ``InferenceNetwork``)."""
 	try:
 		net = unet.build(checkpoint["arch"])
 		net.load_state_dict(checkpoint["state_dict"])
 	except (KeyError, RuntimeError, ValueError) as exc:
 		raise click.ClickException(f"the checkpoint does not describe a usable network: {exc}") from exc
-	net = net.to(device).eval()
+	net = unet.fold_batchnorm(net.eval()).to(device)
 	if device.type == "cuda":
 		net = net.to(memory_format=torch.channels_last)
-	return net
+	return InferenceNetwork(net, compile_network=device.type == "cuda")
 
 
 def pad_to_multiple(tile: torch.Tensor, multiple: int) -> torch.Tensor:
@@ -184,19 +210,27 @@ def pad_to_multiple(tile: torch.Tensor, multiple: int) -> torch.Tensor:
 
 
 @torch.no_grad()
-def denoise_planes(net: unet.UNet, planes, plans, scale: float, device) -> np.ndarray:
+def denoise_planes(net, planes, plans, scale: float, device) -> np.ndarray:
 	"""Denoised centre slice, in input units, from ``2 * ctx + 1`` scaled float16 planes on the device.
 
 	``plans`` are the ``axis_plan`` tiles for y and x; each tile's prediction is cropped to its write range.
+	Tiles run under ``common.inference_autocast``; a tile whose prediction is not finite (fp16 overflow) is
+	redone in float32 on the uncompiled network.
 	"""
 	plan_y, plan_x = plans
 	result = np.empty(planes[0].shape, np.float32)
 	for read_y0, read_y1, write_y0, write_y1 in plan_y:
 		for read_x0, read_x1, write_x0, write_x1 in plan_x:
-			tile = torch.stack([plane[read_y0:read_y1, read_x0:read_x1] for plane in planes])[None].float()
-			with common.autocast(torch, device):
-				prediction = net(pad_to_multiple(tile, net.multiple))
+			tile = pad_to_multiple(
+				torch.stack([plane[read_y0:read_y1, read_x0:read_x1] for plane in planes])[None].float(), net.multiple)
+			with common.inference_autocast(torch, device):
+				prediction = net(tile)
 			core = prediction[0, 0, write_y0 - read_y0:write_y1 - read_y0, write_x0 - read_x0:write_x1 - read_x0]
+			if not bool(torch.isfinite(core).all()):
+				log.write("N2I Apply", f"non-finite reduced-precision tile at y {write_y0}:{write_y1}, x {write_x0}:"
+							f"{write_x1}; redone in float32", log_level=LOG.WARN)
+				prediction = getattr(net, "eager", net)(tile)
+				core = prediction[0, 0, write_y0 - read_y0:write_y1 - read_y0, write_x0 - read_x0:write_x1 - read_x0]
 			result[write_y0:write_y1, write_x0:write_x1] = (core * scale).cpu().numpy()
 	return result
 
