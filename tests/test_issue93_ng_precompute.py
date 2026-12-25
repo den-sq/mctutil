@@ -168,3 +168,22 @@ def test_ng_precompute_segmentation_dtype_and_chunk_defaults(tmp_path, monkeypat
 	assert plan.chunk_size == (4, 3, 1)
 	assert coerce_segmentation_dtype(np.dtype("uint64"), "compressed_segmentation", None) == np.dtype("uint64")
 	assert create_volume_info(plan, spec)["scales"][0]["compressed_segmentation_block_size"] == [8, 8, 8]
+
+
+def test_precompute_passes_a_view_of_the_staged_plane_to_cloudvolume(monkeypatch):
+	planes = np.arange(2 * 3 * 5, dtype=np.uint16).reshape(2, 3, 5)
+	writes = []
+
+	class Volume:
+		def __setitem__(self, region, image):
+			writes.append(region)
+			assert np.shares_memory(image, planes[1])
+			assert image.shape == (5, 3, 1, 1)
+			assert np.array_equal(image[:, :, 0, 0], planes[1].T)
+
+	monkeypatch.setattr(precompute_module, "_WORKER_SOURCE", planes)
+	monkeypatch.setattr(precompute_module, "_WORKER_VOLUME", Volume())
+	monkeypatch.setattr(precompute_module, "_WORKER_DTYPE", planes.dtype)
+	monkeypatch.setattr(precompute_module, "_WORKER_OFFSET_Z", 10)
+	assert precompute_module._write_slice((4, 1)) == 4
+	assert writes == [np.s_[:, :, 14:15, 0:1]]
