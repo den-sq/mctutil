@@ -12,6 +12,7 @@ def test_mctutil_root_help_lists_category_groups():
 	assert result.exit_code == 0, result.output
 	for name in [
 		"transform", "sino", "als832", "flats", "ng", "mesh", "transport", "mem", "parse", "phase", "hpc", "mosaic",
+		"denoise",
 	]:
 		assert name in result.output
 

@@ -27,6 +27,14 @@ can be used in an ordinary Python environment.
   `environment.yml` uses the same compatibility bounds as pip metadata.
 - Dragonfly APIs are excluded from pip and conda metadata because they exist
   only inside the ORS Dragonfly runtime.
+- PyTorch is an optional runtime dependency of `mctutil denoise` only. It is
+  excluded from pip and conda metadata because the right build depends on the
+  machine's CUDA driver (and a CUDA wheel is several GB, which CI and the
+  default environment should not carry). The commands import it lazily and
+  stop with an explanation when it is missing; `--help` and
+  `denoise n2i-train --dry-run` work without it. The `[denoise]` extra covers
+  the rest (`tifffile`). Tested with PyTorch 2.15 (CUDA 13.2 build, and on
+  the CPU, which works but is slow).
 
 ## Verification
 
@@ -55,3 +63,9 @@ python scripts/check_optional_dependencies.py --extra google-sheets
 
 Repeat `--extra` to check a combination. TomoPy, GDAL, OpenCV, and Dragonfly
 commands must be checked in their supported conda or application runtime.
+The PyTorch-backed `denoise` tests skip without `torch`; run them in an
+environment that has it:
+
+```console
+python -m pytest tests/test_denoise_n2i.py
+```

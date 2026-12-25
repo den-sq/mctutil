@@ -22,6 +22,8 @@ EXTRA_MODULES: dict[str, tuple[str, ...]] = {
 	"flats": ("scipy", "tifffile"),
 	"transform": ("h5py", "tifffile", "zarr"),
 	"mosaic": ("h5py", "scipy", "tifffile"),
+	# PyTorch is runtime-provided (CUDA-build specific), see DEPENDENCIES.md.
+	"denoise": ("tifffile",),
 	"ng": (
 		"cloudvolume",
 		"cloudfiles",

@@ -75,6 +75,8 @@ CASES = [
 	CommandCase("mctutil/mosaic/wiener.py", "wiener"),
 	CommandCase("mctutil/mosaic/window.py", "window"),
 	CommandCase("mctutil/mosaic/window.py", "to_u16_command"),
+	CommandCase("mctutil/denoise/n2i_train.py", "n2i_train"),
+	CommandCase("mctutil/denoise/n2i_apply.py", "n2i_apply"),
 	CommandCase("mctutil/transform/ng.py", "neuroglance"),
 	CommandCase("mctutil/transform/normalize.py", "norm"),
 	CommandCase("mctutil/transform/quickgunzip.py", "gunzip"),
