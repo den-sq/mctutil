@@ -25,7 +25,9 @@ EXTRA_MODULES: dict[str, tuple[str, ...]] = {
 	"ng": (
 		"cloudvolume",
 		"cloudfiles",
+		"imagecodecs",
 		"neuroglancer_scripts",
+		"skimage",
 		"tifffile",
 		"zarr",
 	),
