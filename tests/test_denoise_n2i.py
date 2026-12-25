@@ -398,6 +398,24 @@ def test_apply_tiles_match_one_whole_slice_tile_exactly_at_odd_sizes(trained, tm
 	np.testing.assert_array_equal(read_stack(tmp_path / "tiled", names), expected)
 
 
+def test_apply_strips_match_one_whole_slice_tile_exactly(trained, tmp_path):
+	"""``--strips`` tiles span the full width, ``--tile`` rows high, and reproduce a whole-slice pass bit for bit."""
+	torch = pytest.importorskip("torch")
+	rng = np.random.default_rng(12)
+	volume = (phantom(3, 210)[:, :203, :181] + SIGMA * rng.standard_normal((3, 203, 181))).astype(np.float32)
+	source = write_stack(tmp_path / "odd_size", volume)
+	common_arguments = ["--model", trained[0], "--input", source, "--device", "cpu"]
+
+	with torch.backends.mkldnn.flags(enabled=False):
+		whole = invoke(n2i_apply, common_arguments + ["--output", tmp_path / "whole", "--tile", 256, "--overlap", 64])
+		strips = invoke(n2i_apply, common_arguments + ["--output", tmp_path / "strips", "--tile", 120, "--strips",
+														"--overlap", CONTEXT])
+
+	assert "in 1 x 1 tile(s)" in whole.output and "in 6 x 1 tile(s)" in strips.output
+	names = slice_names(source)
+	np.testing.assert_array_equal(read_stack(tmp_path / "strips", names), read_stack(tmp_path / "whole", names))
+
+
 def test_apply_uint16_window_maps_the_float_output_exactly(stacks, trained, denoised, tmp_path):
 	_, _, even, _ = stacks
 	output = tmp_path / "u16"
