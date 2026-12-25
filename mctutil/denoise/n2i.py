@@ -209,34 +209,75 @@ def pad_to_multiple(tile: torch.Tensor, multiple: int) -> torch.Tensor:
 	return F.pad(tile, (0, pad_x, 0, pad_y), mode=mode)
 
 
+def _tile(planes, read_y, read_x, multiple: int) -> torch.Tensor:
+	"""The planes' read region of one tile as a float32 NCHW batch of one, padded to the network's grid."""
+	y0, y1, x0, x1 = read_y[0], read_y[1], read_x[0], read_x[1]
+	return pad_to_multiple(torch.stack([plane[y0:y1, x0:x1] for plane in planes])[None].float(), multiple)
+
+
+def _core(prediction, read_y, read_x) -> torch.Tensor:
+	"""The part of a tile's prediction that the tile writes."""
+	return prediction[0, 0, read_y[2] - read_y[0]:read_y[3] - read_y[0], read_x[2] - read_x[0]:read_x[3] - read_x[0]]
+
+
 @torch.no_grad()
-def denoise_planes(net, planes, plans, scale: float, device) -> np.ndarray:
-	"""Denoised centre slice, in input units, from ``2 * ctx + 1`` scaled float16 planes on the device.
+def denoise_planes(net, planes, plans, scale: float, device) -> torch.Tensor:
+	"""Denoised centre slice, in input units, as a float32 tensor on the planes' device, from ``2 * ctx + 1``
+	scaled float16 planes.
 
 	``plans`` are the ``axis_plan`` tiles for y and x; each tile's prediction is cropped to its write range.
-	Tiles run under ``common.inference_autocast``; a tile whose prediction is not finite (fp16 overflow) is
-	redone in float32 on the uncompiled network.
+	Tiles run under ``common.inference_autocast``. Whether each tile's prediction is finite stays on the device
+	until the last tile has been queued, so the GPU never waits on the host within a slice; a tile that is not
+	finite (fp16 overflow) is then redone in float32 on the uncompiled network.
 	"""
 	plan_y, plan_x = plans
-	result = np.empty(planes[0].shape, np.float32)
-	for read_y0, read_y1, write_y0, write_y1 in plan_y:
-		for read_x0, read_x1, write_x0, write_x1 in plan_x:
-			tile = pad_to_multiple(
-				torch.stack([plane[read_y0:read_y1, read_x0:read_x1] for plane in planes])[None].float(), net.multiple)
+	result = torch.empty(planes[0].shape, dtype=torch.float32, device=planes[0].device)
+	tiles, finite = [], []
+	for read_y in plan_y:
+		for read_x in plan_x:
 			with common.inference_autocast(torch, device):
-				prediction = net(tile)
-			core = prediction[0, 0, write_y0 - read_y0:write_y1 - read_y0, write_x0 - read_x0:write_x1 - read_x0]
-			if not bool(torch.isfinite(core).all()):
-				log.write("N2I Apply", f"non-finite reduced-precision tile at y {write_y0}:{write_y1}, x {write_x0}:"
-							f"{write_x1}; redone in float32", log_level=LOG.WARN)
-				prediction = getattr(net, "eager", net)(tile)
-				core = prediction[0, 0, write_y0 - read_y0:write_y1 - read_y0, write_x0 - read_x0:write_x1 - read_x0]
-			result[write_y0:write_y1, write_x0:write_x1] = (core * scale).cpu().numpy()
+				prediction = net(_tile(planes, read_y, read_x, net.multiple))
+			core = _core(prediction, read_y, read_x)
+			finite.append(torch.isfinite(core).all())
+			result[read_y[2]:read_y[3], read_x[2]:read_x[3]] = core * scale
+			tiles.append((read_y, read_x))
+	for (read_y, read_x), ok in zip(tiles, torch.stack(finite).tolist()):
+		if not ok:
+			log.write("N2I Apply", f"non-finite reduced-precision tile at y {read_y[2]}:{read_y[3]}, x {read_x[2]}:"
+						f"{read_x[3]}; redone in float32", log_level=LOG.WARN)
+			prediction = getattr(net, "eager", net)(_tile(planes, read_y, read_x, net.multiple))
+			result[read_y[2]:read_y[3], read_x[2]:read_x[3]] = _core(prediction, read_y, read_x) * scale
 	return result
 
 
+def scaled_half(image: torch.Tensor, scale: float) -> torch.Tensor:
+	"""``common.scaled_half`` on ``image``'s device: the same float32 multiply, clip and rounding to float16."""
+	scaled = image * np.float32(1 / scale)
+	return scaled.clamp_(-common.FLOAT16_MAX, common.FLOAT16_MAX).half()
+
+
+def window_to_uint16(values: torch.Tensor, low: float, high: float) -> torch.Tensor:
+	"""``common.window_to_uint16`` on ``values``' device: the same float64 steps, chunk by chunk."""
+	source = values.reshape(-1)
+	target = torch.empty(source.shape, dtype=torch.uint16, device=values.device)
+	for start in range(0, source.numel(), common._UINT16_CHUNK):
+		chunk = (source[start:start + common._UINT16_CHUNK].double() - low) / (high - low) * common.UINT16_MAX
+		chunk = torch.nan_to_num(chunk, nan=0.0).clamp_(0, common.UINT16_MAX).round_()
+		target[start:start + common._UINT16_CHUNK] = chunk.to(torch.uint16)
+	return target.reshape(values.shape)
+
+
+def output_values(values: torch.Tensor, window) -> torch.Tensor:
+	"""A denoised slice as written, on its device: float32, or the global uint16 window when ``window`` is given."""
+	return values if window is None else window_to_uint16(values, *window)
+
+
 class SliceSource:
-	"""Rolling buffer of scaled float16 slices on the device, read ahead on one background thread."""
+	"""Rolling buffer of scaled float16 slices on the device, read ahead on one background thread.
+
+	On CUDA the reader stages each slice in page-locked memory and uploads it on its own stream; the compute
+	stream waits for that copy and scales the slice to float16 itself.
+	"""
 
 	def __init__(self, tiff, paths, shape, scale: float, device):
 		self.tiff, self.paths, self.shape, self.scale, self.device = tiff, paths, shape, scale, device
@@ -244,13 +285,30 @@ class SliceSource:
 		self.pending = {}
 		self.replaced = 0
 		self.reader = ThreadPoolExecutor(max_workers=1)
+		self.cuda = device.type == "cuda"
+		if self.cuda:
+			self.stream = torch.cuda.Stream(device)
+			self.staging = [torch.empty(shape, dtype=torch.float32, pin_memory=True) for _ in range(2)]
+			self.copied = [None, None]
+			self.turn = 0
 
 	def _read(self, index: int):
 		image, bad = common.read_plane(self.tiff, self.paths[index])
 		if image.shape != self.shape:
 			raise click.ClickException(f"{self.paths[index]} is {image.shape[0]} x {image.shape[1]}, "
 										f"expected {self.shape[0]} x {self.shape[1]}")
-		return common.scaled_half(image, self.scale), bad
+		if not self.cuda:
+			return torch.from_numpy(image), None, bad
+		turn, self.turn = self.turn, 1 - self.turn
+		if self.copied[turn] is not None:
+			self.copied[turn].synchronize()
+		np.copyto(self.staging[turn].numpy(), image)
+		with torch.cuda.stream(self.stream):
+			plane = torch.empty(self.shape, dtype=torch.float32, device=self.device)
+			plane.copy_(self.staging[turn], non_blocking=True)
+			self.copied[turn] = torch.cuda.Event()
+			self.copied[turn].record(self.stream)
+		return plane, self.copied[turn], bad
 
 	def prefetch(self, indices) -> None:
 		for index in dict.fromkeys(indices):
@@ -267,9 +325,13 @@ class SliceSource:
 		self.prefetch(indices)
 		for index in dict.fromkeys(indices):
 			if index not in self.resident:
-				array, bad = self.pending.pop(index).result()
+				plane, copied, bad = self.pending.pop(index).result()
 				self.replaced += bad
-				self.resident[index] = torch.from_numpy(array).to(self.device)
+				if copied is not None:
+					compute = torch.cuda.current_stream(self.device)
+					compute.wait_event(copied)
+					plane.record_stream(compute)
+				self.resident[index] = scaled_half(plane.to(self.device), self.scale)
 		return [self.resident[index] for index in indices]
 
 	def close(self) -> None:
@@ -279,19 +341,45 @@ class SliceSource:
 
 
 class SliceWriter:
-	"""Encodes and writes one slice at a time on a background thread."""
+	"""Writes one slice at a time on a background thread.
 
-	def __init__(self, tiff, encode):
-		self.tiff, self.encode = tiff, encode
+	On CUDA each slice is copied into one of two page-locked buffers on a copy stream, so the compute stream
+	goes on to the next slice; the writer thread waits for its copy. A buffer is reused two slices later, after
+	``submit`` has waited for the write that read it.
+	"""
+
+	def __init__(self, tiff, device):
+		self.tiff = tiff
 		self.writer = ThreadPoolExecutor(max_workers=1)
 		self.pending = None
+		self.cuda = device.type == "cuda"
+		if self.cuda:
+			self.stream = torch.cuda.Stream(device)
+			self.staging = {}
+			self.turn = 0
 
-	def _write(self, target: Path, image: np.ndarray) -> None:
-		common.write_slice(self.tiff, target, self.encode(image))
+	def _write(self, target: Path, image, copied) -> None:
+		if copied is not None:
+			copied.synchronize()
+		common.write_slice(self.tiff, target, image.numpy())
 
-	def submit(self, target: Path, image: np.ndarray) -> None:
+	def submit(self, target: Path, values: torch.Tensor) -> None:
 		self.wait()
-		self.pending = self.writer.submit(self._write, target, image)
+		if not self.cuda:
+			self.pending = self.writer.submit(self._write, target, values, None)
+			return
+		key = (self.turn, values.dtype, tuple(values.shape))
+		self.turn = 1 - self.turn
+		if key not in self.staging:
+			self.staging[key] = torch.empty(values.shape, dtype=values.dtype, pin_memory=True)
+		buffer = self.staging[key]
+		self.stream.wait_stream(torch.cuda.current_stream(values.device))
+		with torch.cuda.stream(self.stream):
+			buffer.copy_(values, non_blocking=True)
+			copied = torch.cuda.Event()
+			copied.record(self.stream)
+		values.record_stream(self.stream)
+		self.pending = self.writer.submit(self._write, target, buffer, copied)
 
 	def wait(self) -> None:
 		if self.pending is not None:
@@ -308,17 +396,19 @@ class SliceWriter:
 def apply_stack(net: unet.UNet, tiff, paths, jobs, options: dict, device) -> int:
 	"""Denoise each ``(position, target)`` job of ``paths`` in order; return the non-finite input count.
 
-	``options`` carries ``ctx``, ``scale``, ``shape``, ``plans`` (y and x tile plans), and ``encode``.
+	``options`` carries ``ctx``, ``scale``, ``shape``, ``plans`` (y and x tile plans), and ``window`` (the uint16
+	window, or None for float32 output).
 	"""
 	ctx, scale = options["ctx"], options["scale"]
 	source = SliceSource(tiff, paths, options["shape"], scale, device)
-	writer = SliceWriter(tiff, options["encode"])
+	writer = SliceWriter(tiff, device)
 	try:
 		for done, (position, target) in enumerate(jobs, start=1):
 			planes = source.planes(common.context_indices(position, ctx, len(paths)))
 			if done < len(jobs):
 				source.prefetch(common.context_indices(jobs[done][0], ctx, len(paths)))
-			writer.submit(target, denoise_planes(net, planes, options["plans"], scale, device))
+			writer.submit(target, output_values(denoise_planes(net, planes, options["plans"], scale, device),
+												options["window"]))
 			log.write("N2I Slice", f"{target.name} ({done}/{len(jobs)})", log_level=LOG.INFO)
 		writer.wait()
 	finally:
