@@ -99,9 +99,13 @@ def write_record(output: Path, record: dict) -> None:
 	os.replace(partial, path)
 
 
-def tile_plans(shape, tile: int, overlap: int, features) -> tuple[list, list]:
-	"""y and x tiles aligned to the network's pooling grid; warns when the overlap is below its context."""
-	plans = tuple(axis_plan(size, tile, overlap, pool_multiple(features)) for size in shape)
+def tile_plans(shape, tile: int, overlap: int, features, strips: bool = False) -> tuple[list, list]:
+	"""y and x tiles aligned to the network's pooling grid; warns when the overlap is below its context.
+
+	With ``strips`` each tile spans the slice's full width, ``tile`` rows high.
+	"""
+	widths = (tile, shape[1] if strips else tile)
+	plans = tuple(axis_plan(size, width, overlap, pool_multiple(features)) for size, width in zip(shape, widths))
 	radius = context_radius(features)
 	if overlap < radius and max(len(plan) for plan in plans) > 1:
 		log.write("N2I Plan", f"--overlap {overlap} is below the {radius} px context radius of this "
@@ -129,6 +133,9 @@ def describe(checkpoint: dict) -> str:
 				help="uint16 mapping: round(clip((v - LO) / (HI - LO), 0, 1) * 65535). Required for uint16.")
 @click.option("--tile", type=click.IntRange(min=1), default=2048, show_default=True,
 				help="Inference tile size (px); lower it if the GPU runs out of memory.")
+@click.option("--strips", is_flag=True,
+				help="Tile each slice as full-width strips --tile rows high: fewer pixels computed twice where tiles "
+					"overlap, for more GPU memory per tile.")
 @click.option("--overlap", type=click.IntRange(min=0), default=64, show_default=True,
 				help="Minimum context (px) kept around every tile's written region.")
 @click.option("--z-range", "span", type=SliceSpan(), metavar="A:B",
@@ -138,7 +145,7 @@ def describe(checkpoint: dict) -> str:
 @click.option("--overwrite", is_flag=True,
 				help="Rewrite outputs that already exist (default: keep them if made with the same settings).")
 @click.option("--dry-run", is_flag=True, help="Check the inputs and report the plan without denoising.")
-def n2i_apply(model_path, source, output, dtype, window, tile, overlap, span, device, overwrite, dry_run):
+def n2i_apply(model_path, source, output, dtype, window, tile, strips, overlap, span, device, overwrite, dry_run):
 	"""Denoise a slice stack with an n2i-train MODEL.pt.
 
 	Resumable: existing outputs are kept when they were made with the same model, input, dtype and window.
@@ -150,7 +157,7 @@ def n2i_apply(model_path, source, output, dtype, window, tile, overlap, span, de
 	checkpoint = load_checkpoint(torch_module, model_path)
 	paths = stack_paths(source)
 	shape = plane_shape(tiff, paths[0])
-	plans = tile_plans(shape, tile, overlap, checkpoint["arch"]["features"])
+	plans = tile_plans(shape, tile, overlap, checkpoint["arch"]["features"], strips)
 	jobs, kept = plan_jobs(paths, resolve_span(span, len(paths)), output, overwrite)
 	record = run_record(model_path, source, dtype, window)
 	check_record(output, record, kept, overwrite)
