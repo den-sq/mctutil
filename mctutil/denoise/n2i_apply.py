@@ -29,7 +29,6 @@ from mctutil.denoise.common import (
 	stack_paths,
 	tifffile,
 	torch,
-	window_to_uint16,
 )
 from mctutil.shared.log import LOG, log
 
@@ -111,13 +110,6 @@ def tile_plans(shape, tile: int, overlap: int, features) -> tuple[list, list]:
 	return plans
 
 
-def encoder(dtype: str, window):
-	if dtype == "uint16":
-		low, high = window
-		return lambda image: window_to_uint16(image, low, high)
-	return lambda image: image
-
-
 def describe(checkpoint: dict) -> str:
 	arch = checkpoint["arch"]
 	return (f"ctx {checkpoint['ctx']}, scale {checkpoint['scale']:.6g}, features "
@@ -173,7 +165,7 @@ def n2i_apply(model_path, source, output, dtype, window, tile, overlap, span, de
 	output.mkdir(parents=True, exist_ok=True)
 	write_record(output, record)
 	options = {"ctx": checkpoint["ctx"], "scale": checkpoint["scale"], "shape": shape, "plans": plans,
-				"encode": encoder(dtype, window)}
+				"window": window if dtype == "uint16" else None}
 	replaced = n2i.apply_stack(net, tiff, paths, jobs, options, used)
 	if replaced:
 		log.write("N2I Apply", f"{replaced} non-finite input value(s) set to 0", log_level=LOG.WARN)
