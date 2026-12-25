@@ -17,6 +17,7 @@ MODULE_DISTRIBUTIONS = {
 	"googleapiclient": "google-api-python-client",
 	"h5py": "h5py",
 	"igneous": "igneous-pipeline",
+	"imagecodecs": "imagecodecs",
 	"neuroglancer": "neuroglancer",
 	"neuroglancer_scripts": "neuroglancer-scripts",
 	"qrcode": "qrcode",

@@ -360,7 +360,8 @@ def _write_slice(work_item: int | tuple[int, int]) -> int:
 	if image.ndim != 2:
 		raise ValueError(f"Z={z_index} is not a 2-D image: {image.shape}")
 	image = np.asarray(image, dtype=_WORKER_DTYPE)
-	image = np.ascontiguousarray(image.T[:, :, None, None])
+	# CloudVolume consumes XYZC during assignment. The transposed YX view already has X contiguous.
+	image = image.T[:, :, None, None]
 	global_z = _WORKER_OFFSET_Z + z_index
 	_WORKER_VOLUME[:, :, global_z:global_z + 1, 0:1] = image
 	return z_index

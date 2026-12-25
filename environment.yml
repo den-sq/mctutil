@@ -13,6 +13,7 @@ dependencies:
   - google-auth>=2,<3
   - google-auth-oauthlib>=1,<2
   - h5py>=3.10,<4
+  - imagecodecs>=2024.9.22,<2027
   - ipyslurm
   - matplotlib>=3.7,<4
   - natsort>=8.4,<9
