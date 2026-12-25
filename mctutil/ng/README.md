@@ -35,8 +35,11 @@ pipeline and intentionally coexists with `ng build`.
 `mctutil ng build` writes flat gzip chunks using Imagecodecs at level 6.
 The default is six concurrent chunk workers, capped at the available CPU
 count. Set `--workers 1` to serialize chunk writes or use a smaller pool
-to limit memory use. The writer queues at most two chunks per worker and
-finishes each scale before reading it to produce the next. Input ordering,
+to limit memory use. The same pool builds independent output chunks at
+each lower resolution. It bounds outstanding tasks to twice the worker
+count and finishes each scale before reading it to produce the next.
+Each reduction worker holds a destination chunk and processes its source
+chunks one at a time, including the reducer’s temporary arrays. Input ordering,
 RAS orientation, average image reduction and majority label reduction are
 unchanged. Compressed file bytes and sizes can differ from older builds.
 

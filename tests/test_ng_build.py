@@ -2,6 +2,7 @@
 
 import gzip
 import json
+from threading import Barrier, get_ident
 
 from click.testing import CliRunner
 from neuroglancer_scripts.scripts.compute_scales import compute_scales
@@ -33,7 +34,9 @@ def _args(tmp_path):
 	]
 
 
-@pytest.mark.parametrize("kind, workers", [("image", 3), ("rgb", 1), ("segmentation", 2), ("float", 2)])
+@pytest.mark.parametrize(
+	"kind, workers", [("image", 3), ("rgb", 1), ("segmentation", 2), ("float", 2), ("thin", 2)],
+)
 def test_ng_build_matches_serial_reference_across_scales(tmp_path, kind, workers):
 	# Non-square planes and partial chunks exercise every axis and multiple Z slabs.
 	src = np.arange(17 * 21 * 35, dtype=np.uint16).reshape(17, 21, 35)
@@ -46,6 +49,8 @@ def test_ng_build_matches_serial_reference_across_scales(tmp_path, kind, workers
 		args += ["--channel-count", "3", "--strip-gz", "--compress-info"]
 	elif kind == "float":
 		src = src.astype(np.float32) / 123
+	elif kind == "thin":
+		src = src[:1]
 	paths = _paths(tmp_path, src)
 	result = CliRunner().invoke(neuroglance, args, catch_exceptions=False)
 	assert result.exit_code == 0, result.output
@@ -81,3 +86,28 @@ def test_ng_build_reports_writer_failure_before_reading_next_level(tmp_path, mon
 	assert isinstance(result.exception, OSError)
 	assert str(result.exception) == "chunk write failed"
 	assert json.loads((tmp_path / "volume" / "info").read_bytes())["data_type"] == "uint16"
+
+
+def test_pyramid_runs_independent_chunks_concurrently_and_drains_before_next_scale(tmp_path, monkeypatch):
+	_paths(tmp_path, np.ones((3, 9, 35), dtype=np.uint16))
+	monkeypatch.setattr(build, "system_resources", lambda: (2 ** 30, 2))
+	reduce_chunk = build._reduce_chunk
+	both_started = Barrier(2, timeout=10)
+	threads = set()
+	done = set()
+
+	def trace(dataset, downscaler, source, target, factors, box):
+		first = source is dataset.info["scales"][0]
+		if first and box[0].start < 16:
+			threads.add(get_ident())
+			both_started.wait()
+		if not first:
+			assert done == {0, 8, 16}
+		reduce_chunk(dataset, downscaler, source, target, factors, box)
+		if first:
+			done.add(box[0].start)
+
+	monkeypatch.setattr(build, "_reduce_chunk", trace)
+	result = CliRunner().invoke(neuroglance, _args(tmp_path), catch_exceptions=False)
+	assert result.exit_code == 0, result.output
+	assert len(threads) == 2
