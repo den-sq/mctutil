@@ -53,6 +53,7 @@ class ResourcePlan:
 	downsample_workers: int
 	shard_workers: int
 	warning: str | None
+	gpu_sharding: bool = False
 
 
 def parse_size(value: str) -> int:
@@ -172,6 +173,7 @@ def plan_resources(
 	low_chunk: tuple[int, int, int] = LOW_CHUNK,
 	mid_chunk: tuple[int, int, int] = MID_CHUNK,
 	high_chunk: tuple[int, int, int] = HIGH_CHUNK,
+	gpu_sharding: bool = False,
 ) -> ResourcePlan:
 	"""Compute the capacity tier, exact shard targets, and worker limit."""
 	logical_bytes, shard_ceiling, shards = _shard_plan(
@@ -200,7 +202,8 @@ def plan_resources(
 		1,
 		min(requested_workers, cpu_limit, downsample_memory_limit),
 	)
-	shard_workers = max(
+	# One stage owns one CUDA stream and one set of pinned buffers.
+	shard_workers = 1 if gpu_sharding else max(
 		1,
 		min(requested_workers, cpu_limit, shard_memory_limit),
 	)
@@ -222,6 +225,7 @@ def plan_resources(
 		downsample_workers=downsample_workers,
 		shard_workers=shard_workers,
 		warning=warning,
+		gpu_sharding=gpu_sharding,
 	)
 
 
@@ -252,6 +256,8 @@ def log_resource_plan(
 		),
 		log_level=LOG.INFO,
 	)
+	if include_shards and plan.gpu_sharding:
+		log.write(label, "GPU sharding requested with one worker and CPU fallback.", log_level=LOG.INFO)
 	if include_shards:
 		groups = {}
 		for mip, chunk, _count, capacity in plan.shards:

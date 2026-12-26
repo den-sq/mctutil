@@ -87,3 +87,47 @@ resumed queue releases existing leases before draining so tasks from a killed
 run are immediately available. Use `--preserve-leases` on the leaf commands, or
 `--preserve-queue-leases` on `ng publish`, when other workers intentionally
 share the same queue.
+
+## Optional GPU sharding
+
+`ng shard` and the shard stage of `ng publish` accept `--gpu-sharding`.
+The default CPU path needs no CUDA installation. Both paths produce
+standard gzip shards and use the same reader, index assembly and writer.
+GPU gzip favors throughput and can produce larger files. Decoded voxels
+are identical. Switching encoders on resume only affects unfinished tasks.
+
+On Linux with an NVIDIA GPU, a compatible driver and the CUDA 13 toolkit,
+build the optional library from the checkout root. The nvCOMP wheel supplies
+the native headers and library. Keep its directory in place after building.
+
+```bash
+gpu="$HOME/.local/lib/mctutil-ng-gpu"
+python -m pip install --target "$gpu" 'nvidia-libnvcomp-cu13>=6.1.0.15,<7'
+nc="$gpu/nvidia/libnvcomp"
+/usr/local/cuda/bin/nvcc -std=c++17 -arch=native -Xcompiler=-fPIC -shared -O3 \
+    -I"$nc/include" mctutil/ng/gpu_shard.cu -L"$nc/lib64" -l:libnvcomp.so.6 \
+    -Xlinker=-rpath -Xlinker="$nc/lib64" -o "$gpu/libmctutil_ng_gpu.so"
+export LD_LIBRARY_PATH="$gpu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+Set the library path in each shell running the commands. Rebuild for a
+different GPU architecture. The following examples use a 512 MiB shard
+ceiling for a new destination. Keep the original capacity when resuming.
+
+```console
+mctutil ng shard SOURCE DESTINATION --gpu-sharding --shard-capacity 512MiB
+mctutil ng publish ROOT --start-at shard --stop-after shard --gpu-sharding --shard-capacity 512MiB
+```
+
+One worker sends the X-contiguous, single-channel uint16 image directly
+to CUDA. A kernel forms the clipped raw chunks. nvCOMP uses gzip algorithm
+0 and returns the compressed bytes in reusable pinned memory. The stage
+reports how many shards it encoded on the GPU and summarizes CPU fallbacks.
+
+The GPU path applies to local raw image rechunking. Input and pinned output
+are each limited to 2 GiB per shard. Device memory also holds the tiled
+chunks, worst-case compressed slots and nvCOMP scratch space. The existing
+capacity plan still determines shard geometry. Larger shards, other layouts,
+a missing library or device, and insufficient GPU memory use the CPU within
+the same single worker. Transfer and compression errors fail the task before
+the writer runs. The persistent queue keeps it available for retry.

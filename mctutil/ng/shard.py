@@ -13,7 +13,7 @@ from mctutil.shared.cloudpaths import (
 	normalize_layer_path,
 	select_layer_encoding,
 )
-from mctutil.ng.image_shard import execute_shard_task
+from mctutil.ng.gpu_shard import gpu_sharding_option, shard_executor
 from mctutil.ng.resource_planning import (
 	log_resource_plan,
 	parse_size,
@@ -260,26 +260,27 @@ def shard_volume(
 	if not expected_existing:
 		state["attempt_started"] = True
 		write_state(state_path, state)
-	run_persistent_tasks(
-		stage_root / f"tasks-{state.get('attempt', 0)}",
-		task_fingerprint,
-		lambda: all_shard_tasks(
-			source,
-			destination,
-			tuple(
-				shard
-				for shard in resources.shards
-				if shard[0] in pending
+	with shard_executor(resources) as execute_task:
+		run_persistent_tasks(
+			stage_root / f"tasks-{state.get('attempt', 0)}",
+			task_fingerprint,
+			lambda: all_shard_tasks(
+				source,
+				destination,
+				tuple(
+					shard
+					for shard in resources.shards
+					if shard[0] in pending
+				),
+				encoding,
 			),
-			encoding,
-		),
-		parallel,
-		lease_seconds,
-		release_leases=release_leases,
-		expected_existing=expected_existing,
-		progress_label="Shard Tasks",
-		execute_task=execute_shard_task,
-	)
+			min(parallel, resources.shard_workers),
+			lease_seconds,
+			release_leases=release_leases,
+			expected_existing=expected_existing,
+			progress_label="Shard Tasks",
+			execute_task=execute_task,
+		)
 	state["completed_mips"] = sorted(set(state["completed_mips"]) | set(pending))
 	state["complete"] = True
 	write_state(state_path, state)
@@ -314,6 +315,7 @@ def shard_volume(
 	show_default=True,
 	help="Shard chunk size for mips 5 and above.",
 )
+@gpu_sharding_option
 @click.option(
 	"--shard-capacity",
 	"capacity_override",
@@ -362,6 +364,7 @@ def shard(
 	lease_seconds: int,
 	release_leases: bool,
 	execute: bool,
+	gpu_sharding: bool = False,
 ) -> None:
 	"""Stage a precomputed pyramid into sharded Neuroglancer scales."""
 	try:
@@ -387,6 +390,7 @@ def shard(
 			low_chunk=low_chunk,
 			mid_chunk=mid_chunk,
 			high_chunk=high_chunk,
+			gpu_sharding=gpu_sharding,
 		)
 		log.write(
 			"Shard",
