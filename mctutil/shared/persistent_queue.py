@@ -8,6 +8,7 @@ import importlib
 from io import StringIO
 import json
 import multiprocessing
+from operator import methodcaller
 from pathlib import Path
 from queue import Empty as EventQueueEmpty
 import threading
@@ -84,8 +85,10 @@ def _drain_worker(
 	task_modules: tuple[str, ...],
 	event_queue,
 	poll=None,
+	execute_task=None,
 ) -> None:
 	"""Lease, execute, and acknowledge tasks until the durable queue is empty."""
+	execute = execute_task or methodcaller("execute")
 	for module_name in task_modules:
 		importlib.import_module(module_name)
 	QueueEmptyError, TaskQueue = _require_taskqueue()
@@ -113,7 +116,7 @@ def _drain_worker(
 				redirect_stdout(stdout_buffer),
 				redirect_stderr(stderr_buffer),
 			):
-				task.execute()
+				execute(task)
 			stopped.set()
 			renewer.join()
 			queue.delete(task, tally=True)
@@ -150,6 +153,7 @@ def _drain_worker_entry(
 	lease_seconds: int,
 	task_modules: tuple[str, ...],
 	event_queue,
+	execute_task,
 ) -> None:
 	try:
 		_drain_worker(
@@ -157,6 +161,7 @@ def _drain_worker_entry(
 			lease_seconds,
 			task_modules,
 			event_queue,
+			execute_task=execute_task,
 		)
 	except Exception:
 		event_queue.put(
@@ -185,6 +190,7 @@ def _parallel_worker_events(
 	task_modules: tuple[str, ...],
 	poll,
 	poll_interval: float,
+	execute_task=None,
 ):
 	context = multiprocessing.get_context("spawn")
 	event_queue = context.Queue()
@@ -192,7 +198,7 @@ def _parallel_worker_events(
 	processes = [
 		context.Process(
 			target=_drain_worker_entry,
-			args=(queue_url, lease_seconds, task_modules, event_queue),
+			args=(queue_url, lease_seconds, task_modules, event_queue, execute_task),
 		)
 		for _index in range(parallel)
 	]
@@ -249,6 +255,7 @@ def drain_file_queue(
 	task_modules: tuple[str, ...] = ("igneous.task_creation",),
 	poll=None,
 	poll_interval: float = 0.1,
+	execute_task=None,
 ) -> list[dict]:
 	"""Execute a file queue in one or more independent worker processes."""
 	if parallel < 1:
@@ -263,6 +270,7 @@ def drain_file_queue(
 				task_modules,
 				_ListEventQueue(events),
 				poll=poll,
+				execute_task=execute_task,
 			)
 		except Exception as exc:
 			raise QueueDrainError(str(exc), events) from exc
@@ -275,6 +283,7 @@ def drain_file_queue(
 		task_modules,
 		poll,
 		poll_interval,
+		execute_task,
 	)
 	_raise_worker_failures(processes, events)
 	return events
@@ -427,6 +436,7 @@ def _drain_with_progress(
 	parallel: int,
 	lease_seconds: int,
 	progress_label: str,
+	**worker_options,
 ) -> QueueCompletionMonitor:
 	initial = min(total, int(queue.completed or 0))
 	active_parallel = min(parallel, max(1, total - initial))
@@ -454,6 +464,7 @@ def _drain_with_progress(
 					active_parallel,
 					lease_seconds,
 					poll=monitor.poll,
+					**worker_options,
 				)
 			except QueueDrainError as exc:
 				worker_events = exc.events
@@ -479,8 +490,13 @@ def run_persistent_tasks(
 	release_leases: bool = True,
 	expected_existing: bool = False,
 	progress_label: str = "Queue Tasks",
+	execute_task=None,
 ) -> dict:
-	"""Insert a task set once and resume its durable queue until completion."""
+	"""Insert a task set once and resume its durable queue until completion.
+
+	A stage can supply a picklable execute_task(task) for leased work.
+	The queue retains responsibility for renewal, failure and acknowledgement.
+	"""
 	_QueueEmptyError, TaskQueue = _require_taskqueue()
 	queue_path = queue_path.resolve()
 	state_path = queue_path / "mctutil-state.json"
@@ -538,6 +554,7 @@ def run_persistent_tasks(
 		parallel,
 		lease_seconds,
 		progress_label,
+		**({"execute_task": execute_task} if execute_task is not None else {}),
 	)
 	monitor.report_overrun()
 	state["status"] = "complete"
