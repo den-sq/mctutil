@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 import click
 
 from mctutil.ng.completeness import check_mip0_completeness
+from mctutil.ng.gpu_shard import gpu_sharding_option
 from mctutil.ng.publish_scope import relaunch_publish_in_scope
 from mctutil.ng.resource_planning import (
 	calculate_memory_reserve,
@@ -432,6 +433,7 @@ def dataset_resources(
 		capacity_override=options["shard_capacity"],
 		memory_capacity=options["memory_capacity"],
 		cpu_limit=options["cpu_count"],
+		gpu_sharding=options.get("gpu_sharding", False),
 	)
 
 
@@ -714,6 +716,7 @@ def run_stage(stage: str, plan: DatasetPlan, options: dict) -> None:
 			high_chunk=(16, 16, 16),
 			capacity_override=resources.shard_ceiling,
 			parallel=resources.shard_workers,
+			gpu_sharding=resources.gpu_sharding,
 			include_mip0=options["stage_include_mip0"],
 			encoding=encoding,
 			queue_dir=queue_root,
@@ -987,6 +990,7 @@ def execute_publish(
 	show_default=True,
 	help="Igneous downsampling memory target in bytes.",
 )
+@gpu_sharding_option
 @click.option(
 	"--shard-capacity",
 	metavar="SIZE",
@@ -1056,6 +1060,7 @@ def publish(  # noqa: C901
 	workers: int | None,
 	downsample_memory: int,
 	shard_capacity: str | None,
+	gpu_sharding: bool,
 	release_queue_leases: bool,
 	upload_jobs: int,
 	mesh_parallel: int,
@@ -1136,6 +1141,7 @@ def publish(  # noqa: C901
 			"workers": workers,
 			"downsample_memory": downsample_memory,
 			"shard_capacity": shard_capacity,
+			"gpu_sharding": gpu_sharding,
 			"memory_capacity": memory_capacity,
 			"cpu_count": cpu_count,
 			"release_queue_leases": release_queue_leases,
