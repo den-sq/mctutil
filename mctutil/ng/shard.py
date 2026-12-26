@@ -13,6 +13,7 @@ from mctutil.shared.cloudpaths import (
 	normalize_layer_path,
 	select_layer_encoding,
 )
+from mctutil.ng.image_shard import execute_shard_task
 from mctutil.ng.resource_planning import (
 	log_resource_plan,
 	parse_size,
@@ -277,6 +278,7 @@ def shard_volume(
 		release_leases=release_leases,
 		expected_existing=expected_existing,
 		progress_label="Shard Tasks",
+		execute_task=execute_shard_task,
 	)
 	state["completed_mips"] = sorted(set(state["completed_mips"]) | set(pending))
 	state["complete"] = True
