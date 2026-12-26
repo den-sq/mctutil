@@ -105,4 +105,5 @@ include = [
 ]
 
 [tool.setuptools.package-data]
+"mctutil.ng" = ["gpu_shard.cu"]
 "mctutil.mem" = ["config/*.json"]

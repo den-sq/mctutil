@@ -112,6 +112,7 @@ def test_run_stage_dispatches_sibling_commands_by_keyword(
 			shard_ceiling=2 * 1024 ** 3,
 			downsample_workers=2,
 			shard_workers=2,
+			gpu_sharding=False,
 		),
 	)
 	dataset = tmp_path / "cell_labels"
@@ -168,6 +169,7 @@ def test_run_stage_dispatches_sibling_commands_by_keyword(
 	assert calls["shard"][1]["release_leases"] is True
 	assert calls["shard"][1]["capacity_override"] == 2 * 1024 ** 3
 	assert calls["shard"][1]["parallel"] == 2
+	assert calls["shard"][1]["gpu_sharding"] is False
 	assert calls["upload"][1]["aws_profile"] == "test-profile"
 	assert calls["mesh"][1]["aws_profile"] == "test-profile"
 
