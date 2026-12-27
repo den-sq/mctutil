@@ -3,13 +3,14 @@ from pathlib import Path
 
 from natsort import natsorted
 from neuroglancer_scripts.scripts.generate_scales_info import generate_scales_info
-from neuroglancer_scripts.scripts.slices_to_precomputed import slices_to_raw_chunks
-from neuroglancer_scripts.scripts.compute_scales import compute_scales
 import json
 import tifffile
 import click
 
 from mctutil.shared.log import log, LOG
+
+
+DEFAULT_WORKERS = 6
 
 
 @click.command()
@@ -28,9 +29,13 @@ from mctutil.shared.log import log, LOG
 				help="Whether to compress info file as gz as well (without changing extension).")
 @click.option("--channel-count", type=click.INT, show_default=True, default=1,
 				help="Number of channels in the input image.")
+@click.option("--workers", type=click.IntRange(min=1), default=DEFAULT_WORKERS, show_default=True,
+				help="Concurrent chunk workers, capped at available CPUs.")
 @click.option('-o', '--output-location', type=click.Path(), required=True)
 def neuroglance(chunk_size, resolution, segmentation, strip_gz, input_path, metadata_info, compress_info,
-				channel_count, output_location):
+				channel_count, output_location, workers=DEFAULT_WORKERS):
+	from mctutil.ng.build import write_scales
+
 	log.write("Neuroglance", f"Input folder: {input_path} to {output_location}", log_level=LOG.STATUS)
 	image_paths = natsorted(Path(input_path).glob("**/*.tif*"))
 	Path(output_location).mkdir(exist_ok=True, parents=True)
@@ -78,8 +83,7 @@ def neuroglance(chunk_size, resolution, segmentation, strip_gz, input_path, meta
 		json.dump(json_metadata, handle)
 
 	generate_scales_info(metadata_info, output_location, chunk_size)
-	slices_to_raw_chunks([image_paths], output_location, "RAS", options={"flat": True})
-	compute_scales(output_location, "majority" if segmentation else "average", options={"flat": True})
+	write_scales(output_location, image_paths, workers)
 
 	if strip_gz:
 		for out_file in Path(output_location).glob("**/*.gz"):
