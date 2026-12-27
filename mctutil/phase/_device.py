@@ -30,8 +30,8 @@ def _cupy():
 		import cupyx.scipy.fft as cfft
 	except ImportError as error:
 		raise ImportError(
-			"device='cuda' needs CuPy built for the local CUDA driver "
-			"(pip install cupy-cuda12x or cupy-cuda13x)") from error
+			"device='cuda' needs CuPy built for the local CUDA driver (the cupy-cuda12x or "
+			"cupy-cuda13x wheel); see DEPENDENCIES.md") from error
 	return cupy, cfft
 
 
