@@ -52,6 +52,11 @@ mosaic = [
   "scipy>=1.10,<1.16",
   "tifffile>=2024.8.30,<2025.5.21",
 ]
+# PyTorch is also required but is not declared: its wheel must match the CUDA
+# driver, so it comes from the runtime environment (see DEPENDENCIES.md).
+denoise = [
+  "tifffile>=2024.8.30,<2025.5.21",
+]
 ng = [
   "cloud-files>=6.1.1,<7",
   "cloud-volume>=12.13,<13",
