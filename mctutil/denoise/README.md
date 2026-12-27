@@ -117,6 +117,14 @@ time per slice with bf16 and no folding, 2.9 s folded with fp16, and 2.5 s
 compiled (about 15 s of one-time compilation per run). Larger tiles were not
 faster (4096: 3.1 s folded, bf16). Lower `--tile` if a GPU runs out of memory.
 
+With `--strips` each tile spans the slice's full width and `--tile` sets its height. That computes fewer pixels twice
+where tiles overlap. On 11632-px slices, six 2048-row strips compute 143 M pixels against 151 M for 36 square tiles.
+- **Speed:** about 7% faster on an RTX A6000: 2.085 s a slice against 2.22–2.25 s, alternating runs of AAA588 slices
+  2152–2167.
+- **Memory:** 11.9 GiB peak GPU memory against 2.5 GiB.
+- **Output:** strips and square tiles differ only by the fp16 rounding of the convolution kernels. 3% of uint16
+  values change, median 0, max 21 steps, and both are a median 2 steps from a float32 pass.
+
 `--dtype uint16` maps `round(clip((v - LO) / (HI - LO), 0, 1) * 65535)`, so LO
 becomes 0 and HI 65535. Outputs are written atomically (a hidden `.part` file
 renamed into place); existing outputs are kept unless `--overwrite` is given, so
