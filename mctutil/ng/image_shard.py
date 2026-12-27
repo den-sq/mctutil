@@ -85,34 +85,41 @@ def _local_transfer(task):
 	return call
 
 
-def execute_shard_task(task):
+def execute_shard_task(task, *, encoder=None):
 	"""Use the queued Igneous plan, leaving other transfer modes to Igneous."""
 	from cloudfiles import CloudFile
 	from cloudvolume import CloudVolume
 	from cloudvolume.lib import Bbox, Vec
 
+	def original_transfer():
+		if encoder is not None:
+			encoder.skip("the transfer does not require local raw image rechunking")
+		return task.execute()
+
 	call = _local_transfer(task)
 	if call is None:
-		return task.execute()
+		return original_transfer()
 	src_path, dst_path = call.args
 	options = call.keywords
 	mip = options.get("mip", 0)
 	fill = options.get("fill_missing", False)
 	dst = CloudVolume(dst_path, mip=mip, fill_missing=fill, compress=None)
 	if dst.layer_type != "image" or dst.encoding != "raw" or not dst.image.is_sharded(mip):
-		return task.execute()
+		return original_transfer()
 	reader = dst.image.shard_reader(mip)
 	spec = reader.spec
 	if spec.data_encoding != "gzip":
-		return task.execute()
+		return original_transfer()
 	src = CloudVolume(src_path, mip=mip, fill_missing=fill, bounded=False)
 	if np.array_equal(src.chunk_size, dst.chunk_size) or src.bounds != dst.bounds:
-		return task.execute()
+		return original_transfer()
 
 	start = Vec(*options["offset"])
 	bounds = Bbox.clamp(Bbox(start, start + Vec(*options["shape"])), dst.bounds)
 	pixels = src.download(bounds)
-	payloads = _cpu_payloads(dst.image, pixels, bounds, mip, spec)
+	payloads = encoder.encode(dst.image, pixels, bounds, mip, spec) if encoder is not None else None
+	if payloads is None:
+		payloads = _cpu_payloads(dst.image, pixels, bounds, mip, spec)
 	del pixels
 	filename = reader.get_filename(next(iter(payloads)))
 	shard = assemble_shard(spec, payloads)
