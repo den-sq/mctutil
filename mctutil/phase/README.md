@@ -63,6 +63,32 @@ non-periodic inputs require suitable air margins and padding. Regularization
 and `dtype` remain caller choices. Return keys are `B`, `phi`, `delta_proj` and
 `mu_proj`.
 
+### GPU execution (`device="cuda"`)
+
+`retrieve_phase`, `fbp` and `harvest_material_table` accept `device="cpu"`
+(default) or `device="cuda"`. On `cuda`, filters, padding plans and frequency
+grids are still built on the host, so both devices use identical sizes and
+filter values. `retrieve_phase` uploads one chunk of `chunk` angles at a time,
+so device memory scales with `chunk`, not with the stack; `fbp` filters on the
+host and backprojects on the GPU in float64. Inputs and results are host NumPy
+arrays. Results agree with the CPU path to rounding (tests/phase/
+test_phase_device.py: relative error below 1e-5 for float32 retrieval and
+1e-10 for float64 retrieval and `fbp`). The CPU path is unchanged.
+`estimate_line_slope`, `gauss_newton_refine` and `forward_project` run on the
+CPU only. In a harvest configuration, set `"device": "cuda"`.
+
+Measured on an RTX A6000 against a 48-thread Threadripper 3960X, for 7
+distances and 1969 angles at 256 x 3600 pixels: `retrieve_phase` (`ctf` with a
+slope) takes about 75 s per stack against about 28 min, and `fbp` of one
+3600 x 3600 slice about 1.8 s against about 260 s (the CPU `fbp` loop is
+single-threaded). The GPU backprojection is float64 because float32
+coordinates, about 5x faster on this card, put errors of up to 3e-4 of the
+peak at sharp edges.
+
+`device="cuda"` requires CuPy built for the local CUDA driver
+(`cupy-cuda12x` or `cupy-cuda13x`); it is imported only when requested. See
+DEPENDENCIES.md.
+
 ## 6. Exact-model refinement (`gauss_newton_refine`)
 
 The refiner uses exact Fresnel Jacobian-vector products and conjugate gradients.
