@@ -104,7 +104,12 @@ and returns `(slope, info)`, including `explained_fraction`. Harvesting combines
 that estimate with CTF retrieval, row-wise FBP, cluster extraction,
 air-referencing and a material-line fit. `harvest_material_table` returns
 `mu`, `delta`, covariance, fractions, air point, fit, uncertainty and provenance;
-`delta_prior_informed=True` explicitly records the prior's role.
+`delta_prior_informed=True` explicitly records the prior's role. A cluster whose
+`mu` lies below the air cluster's is a reconstruction artefact, not a material
+(on real data, for example, the fringe undershoot in a thin air gap between a
+resin rod and its tube). The harvest leaves it out, asks for one more cluster in
+its place (up to `max_rejected_clusters`, default 2), and records its centroid in
+`provenance['rejected_clusters']`.
 
 `single_distance_multimaterial` uses a known table, reconstruction and
 segmentation to predict and subtract filter error. Its default is **one damped

@@ -758,12 +758,36 @@ def estimate_line_slope(projections, energy_kev, pixel_m, distances_m,
 									if tot > 0 else 0.0)
 	return s_hat, info
 
+def _material_clusters(mu_map, delta_map, n_materials, max_rejected):
+	"""extract_material_points with n_materials material clusters plus air.
+	The air cluster is the one nearest mu = 0; a cluster below it is a
+	reconstruction artefact, so one more cluster is requested per artefact,
+	up to max_rejected. Returns (points, air index, material mask)."""
+	for extra in range(max_rejected + 1):
+		pts = extract_material_points(mu_map, delta_map, n_materials + 1 + extra)
+		c = pts['centroids']
+		i_air = int(np.argmin(np.abs(c[:, 0])))
+		below = c[:, 0] < c[i_air, 0]
+		n_below = int(below.sum())
+		if n_below == extra:
+			keep = ~below; keep[i_air] = False
+			return pts, i_air, keep
+		if n_below < extra:
+			raise ValueError(
+				f"harvest_material_table: {n_below} cluster(s) below air with "
+				f"{n_materials + 1 + extra} requested, after {extra} with "
+				f"fewer; the cluster set is unstable: adjust n_materials")
+	raise ValueError(
+		f"harvest_material_table: {n_below} cluster(s) below the air cluster "
+		f"(mu < {c[i_air, 0]:.4g}) exceed max_rejected_clusters="
+		f"{max_rejected}: reconstruction artefacts dominate the histogram")
+
 def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 							angles_deg, n_materials, rows=None, slope=None,
 							bootstrap=True, air_correct=True, pad=True,
 							reg_phi=(1e-6, 1e-10), reg_B=1e-10,
 							air_ratio=0.05, slope_sensitivity=None,
-							n_folds=0, device='cpu'):
+							n_folds=0, device='cpu', max_rejected_clusters=2):
 	"""One call from a multi-distance scan to a material table, with the
 	epistemic status of each output made explicit:
 
@@ -803,6 +827,14 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 		('centroid_cov_full_est'); angular undersampling inflates
 		replicate scatter, making this estimate conservative.
 
+	max_rejected_clusters : int, default 2. A cluster whose mu lies below
+		the air cluster's is not a material but a reconstruction artefact
+		(e.g. the fringe undershoot in a thin air gap between a resin rod
+		and its tube). Such clusters are left out of the table and the
+		extraction asks for one more cluster per artefact, up to this many;
+		their (mu, delta) centroids are returned in
+		provenance['rejected_clusters']. Raises ValueError if more remain.
+
 	Covariances in 'cov' remain within-cluster voxel scatter (PSF-
 	correlated; not centroid standard errors). Requires an air/vacuum
 	region in the field of view. Noisy data: supply a rough slope; real
@@ -830,10 +862,9 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 							for k in rows])
 		dl_sl = np.stack([fbp(r['delta_proj'][:, k, :], angs_, pixel_m, device)
 							for k in rows])
-		pts = extract_material_points(mu_sl, dl_sl, n_materials + 1)
+		pts, i_air, keep = _material_clusters(mu_sl, dl_sl, n_materials,
+												max_rejected_clusters)
 		c = pts['centroids']
-		i_air = int(np.argmin(np.abs(c[:, 0])))
-		keep = np.ones(len(c), bool); keep[i_air] = False
 		if abs(c[i_air, 0]) > 0.3*np.min(np.abs(c[keep, 0])):
 			raise ValueError(
 				"harvest_material_table: no clear air cluster (|mu_air| is "
@@ -845,8 +876,10 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 			mu_m -= air_pt[0]; dl_m -= air_pt[1]
 		order = np.argsort(mu_m)
 		cov = [pts['cov'][k] for k in np.where(keep)[0][order]]
+		rejected = np.ones(len(c), bool); rejected[keep] = False
+		rejected[i_air] = False
 		return (mu_m[order], dl_m[order], cov,
-				pts['fractions'][keep][order], air_pt)
+				pts['fractions'][keep][order], air_pt, c[rejected])
 
 	_device._check(device)
 	slope_used, sinfo = slope, None
@@ -855,7 +888,7 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 			raise ValueError("supply slope or enable bootstrap")
 		slope_used, sinfo = estimate_line_slope(P, energy_kev, pixel_m,
 												distances_m, pad=pad)
-	mu_m, dl_m, cov, fr, air_pt = _points(slope_used, P, angles_arr)
+	mu_m, dl_m, cov, fr, air_pt, rejected = _points(slope_used, P, angles_arr)
 	sens = None
 	if slope_sensitivity:
 		lo = _points(slope_used*(1 - slope_sensitivity), P, angles_arr)[1]
@@ -902,6 +935,7 @@ def harvest_material_table(projections, energy_kev, pixel_m, distances_m,
 								distances_m=list(np.atleast_1d(distances_m)),
 								rows=rows, air_correct=air_correct,
 								device=device,
+								rejected_clusters=rejected,
 								slope_source=('estimated' if slope is None
 												else 'supplied'),
 								slope_info=sinfo))
